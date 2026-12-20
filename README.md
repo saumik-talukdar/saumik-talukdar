@@ -90,16 +90,17 @@ public class Saumik {
       <h3>🔎 Documind</h3>
       <p>A learning-focused retrieval-augmented generation project exploring document ingestion, chunking, embeddings, vector search, and retrieval evaluation.</p>
       <p><b>Python · RAG · ChromaDB · NLP</b></p>
+      <a href="https://github.com/saumik-talukdar/DocuMind">View repository ↗</a>
     </td>
     <td width="50%" valign="top">
       <h3>🔗 ShrnkIt</h3>
       <p>A URL-shortening backend exploring authentication, refresh-token sessions, Redis caching, rate limiting, and analytics.</p>
       <p><b>Java · Spring Boot · PostgreSQL · Redis</b></p>
+      <a href="https://github.com/saumik-talukdar/ShrnkIt">View repository ↗</a>
     </td>
   </tr>
 </table>
 
-> Project descriptions are concise summaries. Add or update repository links as each project becomes public.
 
 ## `dashboard`
 
