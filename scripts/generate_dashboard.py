@@ -132,6 +132,85 @@ def fetch_stats(user, created_year, off):
             "current": cur, "longest": longest}
 
 
+# ------------------------------------------------------- stack detection ----
+SKIP_LANGS = {"HTML", "CSS", "SCSS", "Dockerfile", "Makefile", "Batchfile", "PLpgSQL",
+              "Jupyter Notebook", "Shell", "PowerShell"}
+MANIFEST = re.compile(r"(^|/)(requirements[^/]*\.txt|pyproject\.toml|pom\.xml|build\.gradle(\.kts)?|"
+                      r"package\.json|go\.mod|[^/]+\.csproj|docker-compose[^/]*\.ya?ml|Cargo\.toml)$", re.I)
+TECH_RULES = [(name, re.compile(rx, re.I)) for name, rx in [
+    ("Spring Boot", r"spring-boot|springframework\.boot"), ("FastAPI", r"\bfastapi\b"),
+    ("Django", r"\bdjango\b"), ("Flask", r"\bflask\b"), ("Pydantic", r"\bpydantic\b"),
+    ("SQLAlchemy", r"sqlalchemy"), ("Hono", r"[\"']hono[\"'/]"), ("Express", r"[\"']express[\"']"),
+    ("React", r"[\"']react[\"']"), ("Next.js", r"[\"']next[\"']"), ("Tailwind CSS", r"tailwindcss"),
+    ("PostgreSQL", r"postgres|psycopg|asyncpg|pgx|org\.postgresql"),
+    ("MongoDB", r"mongodb|mongoose|pymongo|\bmotor\b"), ("Redis", r"\bredis|jedis|lettuce|ioredis"),
+    ("RabbitMQ", r"rabbitmq|amqp|\bpika\b"), ("Kafka", r"kafka"), ("ChromaDB", r"chromadb"),
+    ("LangChain", r"langchain"), ("scikit-learn", r"scikit-learn|sklearn"), ("PyTorch", r"\btorch\b"),
+    ("Gin", r"gin-gonic"), ("ASP.NET Core", r"microsoft\.aspnetcore"),
+    ("Hibernate/JPA", r"hibernate|spring-boot-starter-data-jpa"), ("JWT", r"jjwt|pyjwt|jsonwebtoken|golang-jwt"),
+]]
+
+
+def gh_raw(path):
+    headers = {"Accept": "application/vnd.github.raw+json", "User-Agent": "profile-dashboard"}
+    if os.environ.get("GITHUB_TOKEN"):
+        headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(API + path, headers=headers), timeout=30) as r:
+            return r.read(200_000).decode("utf-8", "ignore")
+    except urllib.error.URLError:
+        return ""
+
+
+def detect_stack(user, repos, repo_langs, c30):
+    """Infer technologies per repo from languages, topics, file names and dependency manifests."""
+    uses = {}
+    for r in repos:
+        if parse(r["pushed_at"]) < NOW - timedelta(days=365):
+            break
+        techs = set()
+        bytes_ = repo_langs.get(r["name"], {})
+        tot = sum(bytes_.values()) or 1
+        techs |= {k for k, v in bytes_.items() if v / tot >= 0.05 and k not in SKIP_LANGS}
+        for topic in r.get("topics", []):
+            techs |= {n for n, rx in TECH_RULES if rx.search(f'"{topic}"') or rx.search(topic)}
+        tree = gh(f"/repos/{user}/{r['name']}/git/trees/{r.get('default_branch', 'HEAD')}", recursive=1) or {}
+        paths = [e["path"] for e in tree.get("tree", []) if e.get("type") == "blob"
+                 and not re.search(r"node_modules|/vendor/|/dist/", "/" + e["path"])]
+        low = [p.lower() for p in paths]
+        if any(p.endswith("dockerfile") or "docker-compose" in p for p in low):
+            techs.add("Docker")
+        if any(p.startswith(".github/workflows/") for p in low):
+            techs.add("GitHub Actions")
+        if any(p.endswith("tsconfig.json") for p in low):
+            techs.add("TypeScript")
+        manifests = sorted((p for p in paths if MANIFEST.search(p)), key=lambda p: p.count("/"))[:6]
+        for m in manifests:
+            text = gh_raw(f"/repos/{user}/{r['name']}/contents/{m}")
+            techs |= {n for n, rx in TECH_RULES if rx.search(text)}
+        for tname in techs:
+            u = uses.setdefault(tname, {"repos": 0, "last": None, "first": None, "c30": 0})
+            u["repos"] += 1
+            u["c30"] += c30.get(r["name"], 0)
+            pushed, created = parse(r["pushed_at"]), parse(r["created_at"])
+            u["last"] = max(u["last"] or pushed, pushed)
+            u["first"] = min(u["first"] or created, created)
+    return uses
+
+
+def derive(uses):
+    """-> (stack names by recency, set of names used in last ACTIVE_DAYS, 'new to you' learning items)"""
+    ranked = sorted(uses, key=lambda k: (uses[k]["last"], uses[k]["repos"]), reverse=True)
+    active = {norm(k) for k in ranked if uses[k]["last"] >= NOW - timedelta(days=ACTIVE_DAYS)}
+    fresh = [k for k in ranked if uses[k]["first"] >= NOW - timedelta(days=120) and uses[k]["c30"] > 0
+             and k not in ("GitHub Actions", "Docker")]
+    fresh.sort(key=lambda k: -uses[k]["c30"])
+    top = max([uses[k]["c30"] for k in fresh], default=1)
+    learn = [{"name": k, "progress": round(100 * uses[k]["c30"] / top),
+              "label": f"{uses[k]['c30']} commits · 30d"} for k in fresh[:4]]
+    return ranked, active, learn
+
+
 def collect(user, cfg):
     profile = gh(f"/users/{user}")
     if not profile:
@@ -143,8 +222,11 @@ def collect(user, cfg):
 
     ignore = set(cfg.get("ignore_languages", []))
     langs = Counter()
+    repo_langs = {}
     for r in repos[:40]:
-        for k, v in (gh(f"/repos/{user}/{r['name']}/languages") or {}).items():
+        rl = gh(f"/repos/{user}/{r['name']}/languages") or {}
+        repo_langs[r["name"]] = rl
+        for k, v in rl.items():
             if k not in ignore:
                 langs[k] += v
 
@@ -172,7 +254,13 @@ def collect(user, cfg):
         active |= tokens(" ".join([r["name"], r.get("description") or "",
                                    r.get("language") or "", *r.get("topics", [])]))
 
+    uses = detect_stack(user, repos[:40], repo_langs, {r["name"]: r["count"] for r in recent})
+    stack_auto, active_auto, learn_auto = derive(uses)
+    active |= active_auto
+
     return {
+        "name": profile.get("name") or user, "bio": profile.get("bio") or "",
+        "stack_auto": stack_auto, "learn_auto": learn_auto,
         "repos": len(repos), "stars": sum(r["stargazers_count"] for r in repos),
         "followers": profile.get("followers", 0), "langs": langs,
         "recent": recent, "days": days, "active": active,
@@ -197,7 +285,11 @@ def demo(cfg):
             {"name": "demo-limiter", "count": 14, "lang": "Go", "msg": "test: sliding window edge cases"},
             {"name": "demo-bank", "count": 6, "lang": "Java", "msg": "refactor: ledger service"},
         ],
-        "days": days,
+        "days": days, "name": "Saumik Talukdar", "bio": "",
+        "stack_auto": ["Python", "FastAPI", "PostgreSQL", "Pydantic", "React", "Java", "Spring Boot",
+                       "Redis", "Go", "Docker", "GitHub Actions", "TypeScript", "MongoDB", "Hono"],
+        "learn_auto": [{"name": "Hono", "progress": 100, "label": "22 commits · 30d"},
+                       {"name": "Pydantic", "progress": 55, "label": "12 commits · 30d"}],
         "stats": {"commits": 1240, "prs": 58, "issues": 17, "reviews": 9, "total": 1510,
                   "year": 812, "year_label": today.year, "current": 12, "longest": 34},
         "active": tokens("java spring-boot go python fastapi postgresql redis docker react"),
@@ -246,8 +338,8 @@ def render(cfg, d):
     add = o.append
 
     # header
-    add(t(24, 46, "Saumik Talukdar", "title"))
-    add(t(24, 70, cfg.get("tagline", ""), "sub"))
+    add(t(24, 46, d.get("name") or "Saumik Talukdar", "title"))
+    add(t(24, 70, trunc(cfg.get("tagline") or d.get("bio") or "", 80), "sub"))
     stamp = f"live · updated {NOW.strftime('%d %b %Y %H:%M')} UTC"
     add(t(W - 24, 46, stamp, "mut", "end"))
     add(f'<circle class="pulse" cx="{W - 24 - len(stamp) * 6.6 - 12:.0f}" cy="42" r="4" fill="{GREEN}"/>')
@@ -348,10 +440,17 @@ def render(cfg, d):
     # stack + learning
     by = ay + ah + 16
     always = set(cfg.get("always_active", []))
-    chip_svg, chip_h = chips(lx + 20, by + 56, cw - 40, cfg.get("stack", []), d["active"], always)
-    learn = cfg.get("learning", [])
+    hide = {norm(x) for x in cfg.get("hide_stack", [])}
+    stack, seen = [], set()
+    for name in list(d.get("stack_auto", [])) + list(cfg.get("stack", [])):
+        if norm(name) not in seen and norm(name) not in hide:
+            seen.add(norm(name))
+            stack.append(name)
+    stack = stack[:24]
+    chip_svg, chip_h = chips(lx + 20, by + 56, cw - 40, stack, d["active"], always)
+    learn = (list(cfg.get("learning", [])) + d.get("learn_auto", []))[:5]
     bh = max(170, 56 + chip_h + 44, 60 + len(learn) * 40 + 16)
-    add(card(lx, by, cw, bh, "TECH I KNOW"))
+    add(card(lx, by, cw, bh, "TECH I KNOW", "auto-detected"))
     add(chip_svg)
     ly = by + bh - 16
     add(f'<circle cx="{lx + 25}" cy="{ly - 4}" r="4" fill="{ACCENT}"/>')
@@ -359,12 +458,12 @@ def render(cfg, d):
     add(f'<circle cx="{lx + 215}" cy="{ly - 4}" r="4" fill="#21262D" stroke="{BORDER}"/>')
     add(t(lx + 226, ly, "known, not recent", "mut"))
 
-    add(card(rx, by, cw, bh, "CURRENTLY LEARNING"))
+    add(card(rx, by, cw, bh, "CURRENTLY LEARNING", "new tech + goals"))
     for i, item in enumerate(learn):
         y0 = by + 66 + i * 40
         p = max(0, min(100, item.get("progress", 0)))
         add(t(rx + 20, y0, trunc(item["name"], 34), "lbl"))
-        add(t(rx + cw - 20, y0, f"{p}%", "mut", "end"))
+        add(t(rx + cw - 20, y0, item.get("label") or f"{p}%", "mut", "end"))
         add(f'<rect x="{rx + 20}" y="{y0 + 8}" width="384" height="6" rx="3" fill="#21262D"/>')
         add(f'<rect class="grow" style="animation-delay:{i * 120}ms" x="{rx + 20}" y="{y0 + 8}" '
             f'width="{384 * p / 100:.1f}" height="6" rx="3" fill="{GREEN}"/>')

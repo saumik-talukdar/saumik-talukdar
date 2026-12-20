@@ -1,18 +1,14 @@
 {
   "github_user": "saumik-talukdar",
-  "tagline": "Backend-focused Software Engineer  ·  APIs & distributed systems",
+  "tagline": "",
   "utc_offset_hours": 6,
   "ignore_languages": ["Jupyter Notebook", "Dockerfile", "Makefile"],
   "hide_repos": [],
-  "stack": [
-    "Java", "Spring Boot", "Go", "Python", "FastAPI", "TypeScript",
-    "React", "PostgreSQL", "MongoDB", "Redis", "RabbitMQ", "Docker",
-    "Linux", "Git", "Hono", "Express"
-  ],
+  "stack": ["Linux", "Git"],
+  "hide_stack": [],
   "always_active": ["FastAPI"],
   "learning": [
     { "name": "Go concurrency & networking", "progress": 40 },
-    { "name": "RAG pipelines & evaluation", "progress": 30 },
-    { "name": "Linux / DevOps / cloud", "progress": 35 }
+    { "name": "RAG pipelines & evaluation", "progress": 30 }
   ]
 }
