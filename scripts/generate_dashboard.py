@@ -88,20 +88,23 @@ def graphql(query, variables):
 STATS_Q = """query($login:String!,$from:DateTime!,$to:DateTime!){user(login:$login){
 contributionsCollection(from:$from,to:$to){totalCommitContributions totalPullRequestContributions
 totalIssueContributions totalPullRequestReviewContributions
-contributionCalendar{weeks{contributionDays{date contributionCount}}}}}}"""
+contributionCalendar{weeks{contributionDays{date contributionCount}}}}repositoriesContributedTo(first:1,contributionTypes:[COMMIT,ISSUE,PULL_REQUEST,REPOSITORY]){totalCount}}}"""
 
 
 def fetch_stats(user, created_year, off):
     """All-time commits/PRs/issues/reviews + streaks, one GraphQL call per calendar year."""
     tot = Counter()
     days = {}
+    contributed = 0
     for y in range(created_year, NOW.year + 1):
         to = min(NOW, datetime(y, 12, 31, 23, 59, 59, tzinfo=timezone.utc))
         data = graphql(STATS_Q, {"login": user, "from": f"{y}-01-01T00:00:00Z",
                                  "to": to.strftime("%Y-%m-%dT%H:%M:%SZ")})
-        cc = ((data or {}).get("user") or {}).get("contributionsCollection")
+        uu = (data or {}).get("user") or {}
+        cc = uu.get("contributionsCollection")
         if not cc:
             return None
+        contributed = (uu.get("repositoriesContributedTo") or {}).get("totalCount", contributed)
         tot["commits"] += cc["totalCommitContributions"]
         tot["prs"] += cc["totalPullRequestContributions"]
         tot["issues"] += cc["totalIssueContributions"]
@@ -111,25 +114,38 @@ def fetch_stats(user, created_year, off):
                 days[dd["date"]] = dd["contributionCount"]
     today = (NOW + off).date()
     ordered = sorted(days)
+    fmt = lambda x: f"{x:%b} {x.day}" + ("" if x.year == today.year else f", {x.year}")
     longest = run = 0
-    prev = None
+    prev = run_start = None
+    best = (None, None)
+    first = None
     for k in ordered:
         d = datetime.strptime(k, "%Y-%m-%d").date()
         if days[k] > 0:
-            run = run + 1 if prev and (d - prev).days == 1 else 1
-            longest = max(longest, run)
+            first = first or d
+            if prev and (d - prev).days == 1:
+                run += 1
+            else:
+                run, run_start = 1, d
+            if run > longest:
+                longest, best = run, (run_start, d)
             prev = d
         else:
             run, prev = 0, None
     cur, d = 0, today
     if days.get(d.isoformat(), 0) == 0:   # today not committed yet: streak is still alive
         d -= timedelta(days=1)
+    cur_end = d
     while days.get(d.isoformat(), 0) > 0:
         cur += 1
         d -= timedelta(days=1)
+    cur_range = f"{fmt(d + timedelta(days=1))} – {fmt(cur_end)}" if cur else "no active streak"
+    long_range = f"{fmt(best[0])} – {fmt(best[1])}" if longest else "—"
+    since = fmt(first) + (f", {first.year}" if first and first.year == today.year else "") if first else "—"
     year = sum(v for k, v in days.items() if k.startswith(str(today.year)))
     return {**tot, "total": sum(days.values()), "year": year, "year_label": today.year,
-            "current": cur, "longest": longest}
+            "current": cur, "longest": longest, "contributed": contributed,
+            "cur_range": cur_range, "long_range": long_range, "since": since}
 
 
 # ------------------------------------------------------- stack detection ----
@@ -291,7 +307,9 @@ def demo(cfg):
         "learn_auto": [{"name": "Hono", "progress": 100, "label": "22 commits · 30d"},
                        {"name": "Pydantic", "progress": 55, "label": "12 commits · 30d"}],
         "stats": {"commits": 1240, "prs": 58, "issues": 17, "reviews": 9, "total": 1510,
-                  "year": 812, "year_label": today.year, "current": 12, "longest": 34},
+                  "year": 812, "year_label": today.year, "current": 12, "longest": 34,
+                  "contributed": 9, "cur_range": "Dec 9 – Dec 20", "long_range": "Mar 2 – Apr 4",
+                  "since": "Jul 11, 2023"},
         "active": tokens("java spring-boot go python fastapi postgresql redis docker react"),
     }
 
@@ -331,6 +349,19 @@ def chips(x, y, maxw, items, active, always):
     return "".join(parts), cy + 24
 
 
+def calc_rank(commits, prs, issues, reviews, stars, followers):
+    """Same weighting scheme as github-readme-stats: -> (grade, top-percent)."""
+    exp_cdf = lambda x: 1 - 2 ** -x
+    ln_cdf = lambda x: x / (1 + x)
+    parts = [(2, exp_cdf(commits / 1000)), (3, exp_cdf(prs / 50)), (1, exp_cdf(issues / 25)),
+             (1, exp_cdf(reviews / 2)), (4, ln_cdf(stars / 50)), (1, ln_cdf(followers / 10))]
+    rank = 1 - sum(w * v for w, v in parts) / 12
+    pct = rank * 100
+    levels = ["S", "A+", "A", "A-", "B+", "B", "B-", "C+", "C"]
+    limits = [1, 12.5, 25, 37.5, 50, 62.5, 75, 87.5, 100]
+    return next(l for l, t_ in zip(levels, limits) if pct <= t_), pct
+
+
 def render(cfg, d):
     W = 900
     off = timedelta(hours=cfg.get("utc_offset_hours", 0))
@@ -355,33 +386,45 @@ def render(cfg, d):
         add(t(f"{x + 20:.0f}", 134, val, "big"))
         add(t(f"{x + 20:.0f}", 156, label, "mut"))
 
-    # github stats + streak
-    sy, sh = 188, 160
+    # github stats + rank + streak
+    sy, sh = 188, 212
     st = d.get("stats")
     add(card(16, sy, 424, sh, "GITHUB STATS", "all time"))
     add(card(460, sy, 424, sh, "STREAK", "daily contributions"))
+    circ = 2 * 3.14159265 * 42
     if st:
         cells = [("Commits", st["commits"]), ("Pull requests", st["prs"]),
-                 ("Issues", st["issues"]), ("Code reviews", st["reviews"])]
+                 ("Issues", st["issues"]), ("Code reviews", st["reviews"]),
+                 ("Stars earned", d["stars"]), ("Contributed to", st["contributed"])]
         for i, (label, val) in enumerate(cells):
-            cx0, cy0 = 36 + (i % 2) * 200, sy + 74 + (i // 2) * 52
+            cx0, cy0 = 36 + (i % 2) * 135, sy + 74 + (i // 2) * 48
             add(t(cx0, cy0, f"{val:,}", "big"))
-            add(t(cx0, cy0 + 18, label, "mut"))
+            add(t(cx0, cy0 + 17, label, "mut"))
+        grade, pct = calc_rank(st["commits"], st["prs"], st["issues"], st["reviews"],
+                               d["stars"], d["followers"])
+        add(f'<circle cx="368" cy="{sy + 104}" r="42" fill="none" stroke="#21262D" stroke-width="8"/>')
+        add(f'<circle class="ring" cx="368" cy="{sy + 104}" r="42" fill="none" stroke="{ACCENT}" stroke-width="8" '
+            f'stroke-linecap="round" stroke-dasharray="{circ * (100 - pct) / 100:.1f} {circ:.1f}" '
+            f'transform="rotate(-90 368 {sy + 104})"/>')
+        add(t(368, sy + 114, grade, "big", "middle"))
+        add(t(368, sy + 180, f"Rank · top {max(1, round(pct))}%", "mut", "middle"))
+
         cur, lon = st["current"], st["longest"]
         frac = min(1.0, cur / lon) if lon else 0
-        circ = 2 * 3.14159265 * 42
-        add(f'<circle cx="530" cy="{sy + 92}" r="42" fill="none" stroke="#21262D" stroke-width="8"/>')
-        add(f'<circle class="ring" cx="530" cy="{sy + 92}" r="42" fill="none" stroke="{GREEN}" stroke-width="8" '
+        add(f'<circle cx="530" cy="{sy + 104}" r="42" fill="none" stroke="#21262D" stroke-width="8"/>')
+        add(f'<circle class="ring" cx="530" cy="{sy + 104}" r="42" fill="none" stroke="{GREEN}" stroke-width="8" '
             f'stroke-linecap="round" stroke-dasharray="{circ * frac:.1f} {circ:.1f}" '
-            f'transform="rotate(-90 530 {sy + 92})"/>')
-        add(t(530, sy + 100, cur, "big", "middle"))
-        add(t(530, sy + 124, "day streak", "mut", "middle"))
-        rows = [("Longest streak", f"{lon} days"), ("Contributions · all time", f"{st['total']:,}"),
-                (f"Contributions · {st['year_label']}", f"{st['year']:,}")]
-        for i, (label, val) in enumerate(rows):
-            y0 = sy + 78 + i * 32
+            f'transform="rotate(-90 530 {sy + 104})"/>')
+        add(t(530, sy + 112, cur, "big", "middle"))
+        add(t(530, sy + 180, "day streak", "mut", "middle"))
+        rows = [("Current streak", f"{cur} days", st["cur_range"]),
+                ("Longest streak", f"{lon} days", st["long_range"]),
+                ("Contributions", f"{st['total']:,}", f"{st['since']} – present")]
+        for i, (label, val, sub) in enumerate(rows):
+            y0 = sy + 84 + i * 48
             add(t(610, y0, label, "mut"))
             add(t(864, y0, val, "nm", "end"))
+            add(t(610, y0 + 17, sub, "mut"))
     else:
         add(t(36, sy + 80, "Stats appear after the first run in GitHub Actions", "mut"))
 
