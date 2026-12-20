@@ -69,6 +69,69 @@ def tokens(text):
     return out
 
 
+def graphql(query, variables):
+    token = os.environ.get("GITHUB_TOKEN")
+    if not token:
+        return None
+    req = urllib.request.Request(
+        API + "/graphql", data=json.dumps({"query": query, "variables": variables}).encode(),
+        headers={"Authorization": f"Bearer {token}", "User-Agent": "profile-dashboard",
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r).get("data")
+    except urllib.error.URLError as e:
+        print(f"warn: graphql: {e}", file=sys.stderr)
+        return None
+
+
+STATS_Q = """query($login:String!,$from:DateTime!,$to:DateTime!){user(login:$login){
+contributionsCollection(from:$from,to:$to){totalCommitContributions totalPullRequestContributions
+totalIssueContributions totalPullRequestReviewContributions
+contributionCalendar{weeks{contributionDays{date contributionCount}}}}}}"""
+
+
+def fetch_stats(user, created_year, off):
+    """All-time commits/PRs/issues/reviews + streaks, one GraphQL call per calendar year."""
+    tot = Counter()
+    days = {}
+    for y in range(created_year, NOW.year + 1):
+        to = min(NOW, datetime(y, 12, 31, 23, 59, 59, tzinfo=timezone.utc))
+        data = graphql(STATS_Q, {"login": user, "from": f"{y}-01-01T00:00:00Z",
+                                 "to": to.strftime("%Y-%m-%dT%H:%M:%SZ")})
+        cc = ((data or {}).get("user") or {}).get("contributionsCollection")
+        if not cc:
+            return None
+        tot["commits"] += cc["totalCommitContributions"]
+        tot["prs"] += cc["totalPullRequestContributions"]
+        tot["issues"] += cc["totalIssueContributions"]
+        tot["reviews"] += cc["totalPullRequestReviewContributions"]
+        for w in cc["contributionCalendar"]["weeks"]:
+            for dd in w["contributionDays"]:
+                days[dd["date"]] = dd["contributionCount"]
+    today = (NOW + off).date()
+    ordered = sorted(days)
+    longest = run = 0
+    prev = None
+    for k in ordered:
+        d = datetime.strptime(k, "%Y-%m-%d").date()
+        if days[k] > 0:
+            run = run + 1 if prev and (d - prev).days == 1 else 1
+            longest = max(longest, run)
+            prev = d
+        else:
+            run, prev = 0, None
+    cur, d = 0, today
+    if days.get(d.isoformat(), 0) == 0:   # today not committed yet: streak is still alive
+        d -= timedelta(days=1)
+    while days.get(d.isoformat(), 0) > 0:
+        cur += 1
+        d -= timedelta(days=1)
+    year = sum(v for k, v in days.items() if k.startswith(str(today.year)))
+    return {**tot, "total": sum(days.values()), "year": year, "year_label": today.year,
+            "current": cur, "longest": longest}
+
+
 def collect(user, cfg):
     profile = gh(f"/users/{user}")
     if not profile:
@@ -113,6 +176,8 @@ def collect(user, cfg):
         "repos": len(repos), "stars": sum(r["stargazers_count"] for r in repos),
         "followers": profile.get("followers", 0), "langs": langs,
         "recent": recent, "days": days, "active": active,
+        "stats": fetch_stats(user, int((profile.get("created_at") or "2020")[:4]),
+                             timedelta(hours=cfg.get("utc_offset_hours", 0))),
     }
 
 
@@ -133,6 +198,8 @@ def demo(cfg):
             {"name": "demo-bank", "count": 6, "lang": "Java", "msg": "refactor: ledger service"},
         ],
         "days": days,
+        "stats": {"commits": 1240, "prs": 58, "issues": 17, "reviews": 9, "total": 1510,
+                  "year": 812, "year_label": today.year, "current": 12, "longest": 34},
         "active": tokens("java spring-boot go python fastapi postgresql redis docker react"),
     }
 
@@ -196,8 +263,38 @@ def render(cfg, d):
         add(t(f"{x + 20:.0f}", 134, val, "big"))
         add(t(f"{x + 20:.0f}", 156, label, "mut"))
 
+    # github stats + streak
+    sy, sh = 188, 160
+    st = d.get("stats")
+    add(card(16, sy, 424, sh, "GITHUB STATS", "all time"))
+    add(card(460, sy, 424, sh, "STREAK", "daily contributions"))
+    if st:
+        cells = [("Commits", st["commits"]), ("Pull requests", st["prs"]),
+                 ("Issues", st["issues"]), ("Code reviews", st["reviews"])]
+        for i, (label, val) in enumerate(cells):
+            cx0, cy0 = 36 + (i % 2) * 200, sy + 74 + (i // 2) * 52
+            add(t(cx0, cy0, f"{val:,}", "big"))
+            add(t(cx0, cy0 + 18, label, "mut"))
+        cur, lon = st["current"], st["longest"]
+        frac = min(1.0, cur / lon) if lon else 0
+        circ = 2 * 3.14159265 * 42
+        add(f'<circle cx="530" cy="{sy + 92}" r="42" fill="none" stroke="#21262D" stroke-width="8"/>')
+        add(f'<circle class="ring" cx="530" cy="{sy + 92}" r="42" fill="none" stroke="{GREEN}" stroke-width="8" '
+            f'stroke-linecap="round" stroke-dasharray="{circ * frac:.1f} {circ:.1f}" '
+            f'transform="rotate(-90 530 {sy + 92})"/>')
+        add(t(530, sy + 100, cur, "big", "middle"))
+        add(t(530, sy + 124, "day streak", "mut", "middle"))
+        rows = [("Longest streak", f"{lon} days"), ("Contributions · all time", f"{st['total']:,}"),
+                (f"Contributions · {st['year_label']}", f"{st['year']:,}")]
+        for i, (label, val) in enumerate(rows):
+            y0 = sy + 78 + i * 32
+            add(t(610, y0, label, "mut"))
+            add(t(864, y0, val, "nm", "end"))
+    else:
+        add(t(36, sy + 80, "Stats appear after the first run in GitHub Actions", "mut"))
+
     # top languages
-    cy, ch, cw = 188, 300, 424
+    cy, ch, cw = sy + sh + 16, 300, 424
     lx, rx = 16, 460
     add(card(lx, cy, cw, ch, "TOP LANGUAGES", "public repos"))
     langs = d["langs"].most_common(7)
@@ -285,9 +382,11 @@ text{{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',m
 .chip{{font-size:12px}}
 .grow{{transform-box:fill-box;transform-origin:left;animation:gx 1.1s cubic-bezier(.2,.8,.2,1) both}}
 .rise{{transform-box:fill-box;transform-origin:bottom;animation:gy .9s cubic-bezier(.2,.8,.2,1) both}}
+.ring{{animation:rg 1.2s cubic-bezier(.2,.8,.2,1) both}}
 .pulse{{animation:pl 2s ease-in-out infinite}}
 @keyframes gx{{from{{transform:scaleX(0)}}to{{transform:scaleX(1)}}}}
 @keyframes gy{{from{{transform:scaleY(0)}}to{{transform:scaleY(1)}}}}
+@keyframes rg{{from{{stroke-dashoffset:264}}to{{stroke-dashoffset:0}}}}
 @keyframes pl{{0%,100%{{opacity:1}}50%{{opacity:.25}}}}
 """
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img">'
